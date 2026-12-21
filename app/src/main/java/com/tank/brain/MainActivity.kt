@@ -4,13 +4,21 @@ import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.*
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
 import android.hardware.usb.UsbManager
+import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.util.AttributeSet
+import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
+import android.widget.Button
 import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.SeekBar
+import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.camera.core.*
 import androidx.camera.lifecycle.ProcessCameraProvider
@@ -32,11 +40,19 @@ class MainActivity : AppCompatActivity() {
     private lateinit var overlayView: OverlayView
     private var objectDetector: ObjectDetector? = null
     private var usbPort: UsbSerialPort? = null
+    private var boundCamera: Camera? = null
     private val cameraExecutor = Executors.newSingleThreadExecutor()
+
+    private var torchEnabled = false
+    private var torchLevel = 3
+    private var maxTorchLevel = 5
+    private var backCameraId = "0"
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
+        initTorchInfo()
 
         val root = FrameLayout(this)
         previewView = PreviewView(this).apply {
@@ -45,6 +61,59 @@ class MainActivity : AppCompatActivity() {
         overlayView = OverlayView(this, null)
         root.addView(previewView)
         root.addView(overlayView)
+
+        val controlBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.argb(170, 0, 0, 0))
+            setPadding(24, 12, 24, 12)
+        }
+
+        val btnTorch = Button(this).apply {
+            text = "СВЕТ: ВЫКЛ"
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.DKGRAY)
+        }
+
+        val lblLevel = TextView(this).apply {
+            text = " Яркость: $torchLevel/$maxTorchLevel "
+            setTextColor(Color.GREEN)
+            textSize = 16f
+        }
+
+        val seekBar = SeekBar(this).apply {
+            max = (maxTorchLevel - 1).coerceAtLeast(1)
+            progress = (torchLevel - 1).coerceAtLeast(0)
+            layoutParams = LinearLayout.LayoutParams(360, LinearLayout.LayoutParams.WRAP_CONTENT)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
+                    torchLevel = progress + 1
+                    lblLevel.text = " Яркость: $torchLevel/$maxTorchLevel "
+                    if (torchEnabled) applyTorchState()
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {}
+            })
+        }
+
+        btnTorch.setOnClickListener {
+            torchEnabled = !torchEnabled
+            btnTorch.text = if (torchEnabled) "СВЕТ: ВКЛ" else "СВЕТ: ВЫКЛ"
+            btnTorch.setBackgroundColor(if (torchEnabled) Color.rgb(0, 140, 0) else Color.DKGRAY)
+            applyTorchState()
+        }
+
+        controlBar.addView(btnTorch)
+        controlBar.addView(lblLevel)
+        controlBar.addView(seekBar)
+
+        val barParams = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+        ).apply { bottomMargin = 20 }
+
+        root.addView(controlBar, barParams)
         setContentView(root)
 
         setupDetector()
@@ -55,6 +124,43 @@ class MainActivity : AppCompatActivity() {
         } else {
             ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.CAMERA), 101)
         }
+    }
+    private fun initTorchInfo() {
+        try {
+            val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            for (id in cm.cameraIdList) {
+                val chars = cm.getCameraCharacteristics(id)
+                val facing = chars.get(CameraCharacteristics.LENS_FACING)
+                val hasFlash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                if (facing == CameraCharacteristics.LENS_FACING_BACK && hasFlash) {
+                    backCameraId = id
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        maxTorchLevel = chars.get(CameraCharacteristics.FLASH_INFO_STRENGTH_MAXIMUM_LEVEL) ?: 1
+                        torchLevel = (maxTorchLevel / 2).coerceAtLeast(1)
+                    }
+                    break
+                }
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun applyTorchState() {
+        try {
+            val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            if (!torchEnabled) {
+                boundCamera?.cameraControl?.enableTorch(false)
+                cm.setTorchMode(backCameraId, false)
+            } else {
+                boundCamera?.cameraControl?.enableTorch(true)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && maxTorchLevel > 1) {
+                    cm.turnOnTorchWithStrengthLevel(backCameraId, torchLevel)
+                } else {
+                    cm.setTorchMode(backCameraId, true)
+                }
+            }
+            val pwm = if (torchEnabled) (torchLevel * 255 / maxTorchLevel) else 0
+            usbPort?.write("L:$pwm\n".toByteArray(), 10)
+        } catch (_: Exception) {}
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
@@ -137,7 +243,7 @@ class MainActivity : AppCompatActivity() {
             val selector = CameraSelector.DEFAULT_BACK_CAMERA
             cameraProvider.unbindAll()
             val camera = cameraProvider.bindToLifecycle(this, selector, preview, analyzer)
-            // Включаем минимальный зум (сверхширик 0.6x на S22 Ultra)
+            boundCamera = camera
             val minZoom = camera.cameraInfo.zoomState.value?.minZoomRatio ?: 0.6f
             camera.cameraControl.setZoomRatio(minZoom)
         }, ContextCompat.getMainExecutor(this))
