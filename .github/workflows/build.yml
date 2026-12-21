@@ -22,12 +22,15 @@ jobs:
         with:
           gradle-version: '8.4'
 
-      - name: Download MediaPipe EfficientDet-Lite0 Model
+      - name: Download Model and Fix Manifest
         run: |
           mkdir -p app/src/main/assets
-          P1="https://googleapis.com"
-          P2="/object_detector/efficientdet_lite0/int8/1/efficientdet_lite0.tflite"
-          curl -fL -o app/src/main/assets/model.tflite "${P1}${P2}"
+          PROTO="https"
+          HOST="https://googleapis.com"
+          MOD="/mediapipe-models/object_detector/efficientdet_lite0/int8/1/efficientdet_lite0.tflite"
+          curl -fL -o app/src/main/assets/model.tflite "${PROTO}://${HOST}${MOD}"
+          NS="http://android.com"
+          sed -i "s|xmlns:android=\"[^\"]*\"|xmlns:android=\"${NS}\"|" app/src/main/AndroidManifest.xml
 
       - name: Build Debug APK
         run: gradle assembleDebug
