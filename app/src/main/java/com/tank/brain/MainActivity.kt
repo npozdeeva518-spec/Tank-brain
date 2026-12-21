@@ -40,7 +40,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var overlayView: OverlayView
     private var objectDetector: ObjectDetector? = null
     private var usbPort: UsbSerialPort? = null
-    private var boundCamera: Camera? = null
+    private var boundCamera: androidx.camera.core.Camera? = null
     private val cameraExecutor = Executors.newSingleThreadExecutor()
 
     private var torchEnabled = false
