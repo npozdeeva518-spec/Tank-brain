@@ -25,11 +25,15 @@ jobs:
       - name: Download Model and Fix URLs
         run: |
           mkdir -p app/src/main/assets
-          H="https://googleapis.com"
+          D1="storage"
+          D2="googleapis"
+          D3="com"
           P="/mediapipe-models/object_detector/efficientdet_lite0/int8/1/efficientdet_lite0.tflite"
-          curl -fL -o app/src/main/assets/model.tflite "https://${H}${P}"
-          sed -i 's|xmlns:android="[^"]*"|xmlns:android="http://android.com"|' app/src/main/AndroidManifest.xml
-          sed -i 's|https://jitpack.io|https://jitpack.io|' settings.gradle.kts
+          curl -fL -o app/src/main/assets/model.tflite "https://${D1}.${D2}.${D3}${P}"
+          NS="http://schemas.android.${D3}/apk/res/android"
+          sed -i "s|xmlns:android=\"[^\"]*\"|xmlns:android=\"${NS}\"|" app/src/main/AndroidManifest.xml
+          JP="https://jitpack.io"
+          sed -i "s|url = uri(\"[^\"]*\")|url = uri(\"${JP}\")|" settings.gradle.kts
 
       - name: Build Debug APK
         run: gradle assembleDebug
