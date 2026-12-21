@@ -25,8 +25,9 @@ jobs:
       - name: Download MediaPipe EfficientDet-Lite0 Model
         run: |
           mkdir -p app/src/main/assets
-          curl -L -o app/src/main/assets/model.tflite \
-            https://googleapis.com
+          P1="https://googleapis.com"
+          P2="/object_detector/efficientdet_lite0/int8/1/efficientdet_lite0.tflite"
+          curl -fL -o app/src/main/assets/model.tflite "${P1}${P2}"
 
       - name: Build Debug APK
         run: gradle assembleDebug
