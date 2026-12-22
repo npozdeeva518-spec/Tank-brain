@@ -22,12 +22,12 @@ jobs:
         with:
           gradle-version: '8.4'
 
-      - name: Download YOLOv8n TFLite Model and Fix URLs
+      - name: Export Fast INT8 YOLOv8n Model
         run: |
           mkdir -p app/src/main/assets
           pip install --break-system-packages -q ultralytics tensorflow onnx onnx2tf sng4onnx onnx_graphsurgeon
-          yolo export model=yolov8n.pt format=tflite imgsz=640
-          cp yolov8n.tflite app/src/main/assets/yolov8n.tflite
+          yolo export model=yolov8n.pt format=tflite imgsz=320 int8=True
+          cp yolov8n_int8.tflite app/src/main/assets/yolov8n.tflite
           D3="com"
           NS="http://schemas.android.${D3}/apk/res/android"
           sed -i "s|xmlns:android=\"[^\"]*\"|xmlns:android=\"${NS}\"|" app/src/main/AndroidManifest.xml
