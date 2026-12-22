@@ -176,7 +176,8 @@ class MainActivity : AppCompatActivity() {
             imgBuffer.putFloat((px and 0xFF) / 255.0f)
         }
 
-        interpreter.run(imgBuffer, outArray)
+             (interpreter as Interpreter).run(imgBuffer, outArray)
+
 
         val candidates = mutableListOf<YoloBox>()
         val wScale = srcBmp.width.toFloat()
