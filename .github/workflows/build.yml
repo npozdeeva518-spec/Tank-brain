@@ -1,4 +1,4 @@
-name: Build TankBrain APK
+name: Build TankBrain YOLOv8 APK
 
 on:
   push:
@@ -22,14 +22,15 @@ jobs:
         with:
           gradle-version: '8.4'
 
-      - name: Download Heavy EfficientDet-Lite2 Model
+      - name: Download YOLOv8n TFLite Model and Fix URLs
         run: |
           mkdir -p app/src/main/assets
-          D1="storage"
-          D2="googleapis"
+          GH="github.com"
+          REPO="/ultralytics/assets/releases/download/v8.2.0/yolov8n.pt"
+          pip install -q ultralytics tensorflow==2.15.0
+          yolo export model=yolov8n.pt format=tflite imgsz=640 half=True
+          cp yolov8n_saved_model/yolov8n_float16.tflite app/src/main/assets/yolov8n.tflite
           D3="com"
-          P="/mediapipe-models/object_detector/efficientdet_lite2/int8/1/efficientdet_lite2.tflite"
-          curl -fL -o app/src/main/assets/model.tflite "https://${D1}.${D2}.${D3}${P}"
           NS="http://schemas.android.${D3}/apk/res/android"
           sed -i "s|xmlns:android=\"[^\"]*\"|xmlns:android=\"${NS}\"|" app/src/main/AndroidManifest.xml
           JP="https://jitpack.io"
@@ -41,5 +42,5 @@ jobs:
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: TankBrain-APK
+          name: TankBrain-YOLOv8-APK
           path: app/build/outputs/apk/debug/app-debug.apk
