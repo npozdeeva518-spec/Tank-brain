@@ -174,6 +174,15 @@ class MainActivity : AppCompatActivity() {
     private var outScale = 1f
     private var outZeroPoint = 0
 
+        private var inSize = 320
+    private var isNchw = false
+    private var isInt8Input = false
+    private var inScale = 1f
+    private var inZeroPoint = 0
+    private var isInt8Output = false
+    private var outScale = 1f
+    private var outZeroPoint = 0
+
     private fun setupYolo() {
         try {
             val bytes = assets.open("yolov8n.tflite").readBytes()
@@ -189,8 +198,9 @@ class MainActivity : AppCompatActivity() {
             val interp = Interpreter(buf, opts)
             val inTensor = interp.getInputTensor(0)
             val outTensor = interp.getOutputTensor(0)
-            val inShape = inTensor.shape() // [1, 320, 320, 3]
-            inSize = inShape[1]
+            val inShape = inTensor.shape() // [1, 3, 320, 320] или [1, 320, 320, 3]
+            isNchw = (inShape.size == 4 && inShape[1] == 3)
+            inSize = if (isNchw) inShape[2] else inShape[1]
             isInt8Input = (inTensor.dataType() != org.tensorflow.lite.DataType.FLOAT32)
             inScale = inTensor.quantizationParams().scale
             inZeroPoint = inTensor.quantizationParams().zeroPoint
@@ -221,18 +231,23 @@ class MainActivity : AppCompatActivity() {
                 order(ByteOrder.nativeOrder())
             }
 
-            for (px in pixels) {
-                val r = ((px shr 16) and 0xFF) / 255.0f
-                val g = ((px shr 8) and 0xFF) / 255.0f
-                val b = (px and 0xFF) / 255.0f
+            fun putChan(v: Float) {
                 if (isInt8Input) {
-                    inputBuf.put(((r / inScale) + inZeroPoint).toInt().toByte())
-                    inputBuf.put(((g / inScale) + inZeroPoint).toInt().toByte())
-                    inputBuf.put(((b / inScale) + inZeroPoint).toInt().toByte())
+                    inputBuf.put(((v / inScale) + inZeroPoint).toInt().toByte())
                 } else {
-                    inputBuf.putFloat(r)
-                    inputBuf.putFloat(g)
-                    inputBuf.putFloat(b)
+                    inputBuf.putFloat(v)
+                }
+            }
+
+            if (isNchw) {
+                for (px in pixels) putChan(((px shr 16) and 0xFF) / 255.0f)
+                for (px in pixels) putChan(((px shr 8) and 0xFF) / 255.0f)
+                for (px in pixels) putChan((px and 0xFF) / 255.0f)
+            } else {
+                for (px in pixels) {
+                    putChan(((px shr 16) and 0xFF) / 255.0f)
+                    putChan(((px shr 8) and 0xFF) / 255.0f)
+                    putChan((px and 0xFF) / 255.0f)
                 }
             }
             inputBuf.rewind()
