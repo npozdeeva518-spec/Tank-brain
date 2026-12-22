@@ -135,20 +135,18 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Exception) {}
     }
 
-    private fun setupDetector() {
-        val baseOptions = try {
-            BaseOptions.builder().setModelAssetPath("model.tflite").setDelegate(Delegate.GPU).build()
-        } catch (_: Exception) {
-            BaseOptions.builder().setModelAssetPath("model.tflite").build()
-        }
-        val options = ObjectDetector.ObjectDetectorOptions.builder()
-            .setBaseOptions(baseOptions)
-            .setRunningMode(RunningMode.IMAGE)
-            .setMaxResults(8)
-            .setScoreThreshold(0.42f)
-            .build()
-        objectDetector = ObjectDetector.createFromOptions(this, options)
-    }
+     private fun setupDetector() {
+     val baseOptions = BaseOptions.builder()
+         .setModelAssetPath("model.tflite")
+         .build()
+     val options = ObjectDetector.ObjectDetectorOptions.builder()
+         .setBaseOptions(baseOptions)
+         .setRunningMode(RunningMode.IMAGE)
+         .setMaxResults(8)
+         .setScoreThreshold(0.42f)
+         .build()
+     objectDetector = ObjectDetector.createFromOptions(this, options)
+ }
 
     private fun runDualDetection(fullBmp: Bitmap): List<DetectedBox> {
         val det = objectDetector ?: return emptyList()
