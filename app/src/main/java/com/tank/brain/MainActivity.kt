@@ -15,6 +15,7 @@ import android.view.WindowManager
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.camera.core.*
 import androidx.camera.lifecycle.ProcessCameraProvider
@@ -25,12 +26,10 @@ import com.hoho.android.usbserial.driver.UsbSerialPort
 import com.hoho.android.usbserial.driver.UsbSerialProber
 import org.tensorflow.lite.Interpreter
 import java.io.ByteArrayOutputStream
-import java.io.FileInputStream
 import java.net.ServerSocket
 import java.net.Socket
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.nio.channels.FileChannel
 import java.util.concurrent.Executors
 import kotlin.math.max
 import kotlin.math.min
@@ -39,6 +38,7 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var previewView: PreviewView
     private lateinit var overlayView: OverlayView
+    private lateinit var statusLabel: TextView
     private var tflite: Interpreter? = null
     private var usbPort: UsbSerialPort? = null
     private var boundCamera: androidx.camera.core.Camera? = null
@@ -48,6 +48,7 @@ class MainActivity : AppCompatActivity() {
     private var autoCatMode = false
     private var lastCatX = 0.5f
     private var lastCatSeenMs = 0L
+    private var outShape = intArrayOf()
 
     @Volatile private var latestJpeg: ByteArray? = null
     @Volatile private var latestDetections: List<YoloBox> = emptyList()
@@ -75,6 +76,19 @@ class MainActivity : AppCompatActivity() {
         overlayView = OverlayView(this, null)
         root.addView(previewView)
         root.addView(overlayView)
+
+        statusLabel = TextView(this).apply {
+            text = "ИИ: инициализация..."
+            setTextColor(Color.GREEN)
+            setBackgroundColor(Color.argb(170, 0, 0, 0))
+            setPadding(16, 8, 16, 8)
+            textSize = 14f
+        }
+        root.addView(statusLabel, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.TOP or Gravity.START
+        ))
 
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -130,6 +144,10 @@ class MainActivity : AppCompatActivity() {
             ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.CAMERA), 101)
         }
     }
+    private fun setStatus(msg: String) {
+        runOnUiThread { statusLabel.text = msg }
+    }
+
     private fun sendRawCmd(cmd: String) {
         try { usbPort?.write(cmd.toByteArray(), 10) } catch (_: Exception) {}
     }
@@ -148,9 +166,6 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Exception) {}
     }
 
-            private var isTransposedOutput = false
-    private var debugStatus = "ИИ: старт..."
-
     private fun setupYolo() {
         try {
             val bytes = assets.open("yolov8n.tflite").readBytes()
@@ -161,27 +176,24 @@ class MainActivity : AppCompatActivity() {
             }
             val opts = Interpreter.Options().apply { setNumThreads(4) }
             val interp = Interpreter(buf, opts)
-            val inShape = interp.getInputTensor(0).shape()
-            val outShape = interp.getOutputTensor(0).shape()
-            isTransposedOutput = (outShape.size == 3 && outShape[1] == 8400)
+            outShape = interp.getOutputTensor(0).shape()
             tflite = interp
-            debugStatus = "OK in:${inShape.contentToString()} out:${outShape.contentToString()}"
+            setStatus("YOLOv8 загружен | Форма выхода: ${outShape.contentToString()}")
         } catch (e: Exception) {
-            debugStatus = "ERR: ${e.javaClass.simpleName} ${e.message}"
+            setStatus("ОШИБКА ЗАГРУЗКИ: ${e.javaClass.simpleName}: ${e.message}")
         }
-        runOnUiThread { title = debugStatus }
     }
 
     private val imgBuffer: ByteBuffer = ByteBuffer.allocateDirect(1 * 640 * 640 * 3 * 4).apply {
         order(ByteOrder.nativeOrder())
     }
     private val intPixels = IntArray(640 * 640)
-    private val outStd = Array(1) { Array(84) { FloatArray(8400) } }
-    private val outTransposed = Array(1) { Array(8400) { FloatArray(84) } }
 
     private fun runYolo(srcBmp: Bitmap): List<YoloBox> {
         val interpreter = tflite ?: return emptyList()
+        if (outShape.size != 3) return emptyList()
         try {
+            val t0 = SystemClock.uptimeMillis()
             val resized = Bitmap.createScaledBitmap(srcBmp, 640, 640, true)
             resized.getPixels(intPixels, 0, 640, 0, 0, 640, 640)
 
@@ -192,51 +204,74 @@ class MainActivity : AppCompatActivity() {
                 imgBuffer.putFloat((px and 0xFF) / 255.0f)
             }
 
-            if (isTransposedOutput) {
-                (interpreter as Interpreter).run(imgBuffer, outTransposed)
-            } else {
-                (interpreter as Interpreter).run(imgBuffer, outStd)
-            }
+            val d1 = outShape[1]
+            val d2 = outShape[2]
+            val outTensor = Array(1) { Array(d1) { FloatArray(d2) } }
+            (interpreter as Interpreter).run(imgBuffer, outTensor)
 
             val candidates = mutableListOf<YoloBox>()
             val wScale = srcBmp.width.toFloat()
             val hScale = srcBmp.height.toFloat()
 
-            for (i in 0 until 8400) {
-                var maxScore = 0.35f
-                var bestCls = -1
-                for (c in 0 until 80) {
-                    val s = if (isTransposedOutput) outTransposed[0][i][4 + c] else outStd[0][4 + c][i]
-                    if (s > maxScore) {
-                        maxScore = s
-                        bestCls = c
+            if (d2 == 6) {
+                // Вариант А: Встроенный NMS [1, 300, 6] -> [x1, y1, x2, y2, score, classId]
+                for (i in 0 until d1) {
+                    val score = outTensor[0][i][4]
+                    if (score < 0.35f) continue
+                    val clsId = outTensor[0][i][5].toInt()
+                    val x1 = outTensor[0][i][0]
+                    val y1 = outTensor[0][i][1]
+                    val x2 = outTensor[0][i][2]
+                    val y2 = outTensor[0][i][3]
+                    val norm = if (x2 <= 2.0f && y2 <= 2.0f) 1.0f else 1.0f / 640.0f
+                    val rect = RectF(x1 * norm * wScale, y1 * norm * hScale, x2 * norm * wScale, y2 * norm * hScale)
+                    val name = cocoClasses.getOrElse(clsId) { "Obj" }
+                    candidates.add(YoloBox(rect, clsId, "$name ${(score * 100).toInt()}%", score))
+                }
+            } else {
+                // Вариант Б/В: Сырые якоря [1, 84, 8400] или [1, 8400, 84]
+                val transposed = (d1 == 8400)
+                val anchors = if (transposed) d1 else d2
+                val channels = if (transposed) d2 else d1
+                val numClasses = channels - 4
+
+                for (i in 0 until anchors) {
+                    var maxScore = 0.35f
+                    var bestCls = -1
+                    for (c in 0 until numClasses) {
+                        val s = if (transposed) outTensor[0][i][4 + c] else outTensor[0][4 + c][i]
+                        if (s > maxScore) {
+                            maxScore = s
+                            bestCls = c
+                        }
+                    }
+                    if (bestCls != -1) {
+                        val rawCx = if (transposed) outTensor[0][i][0] else outTensor[0][0][i]
+                        val rawCy = if (transposed) outTensor[0][i][1] else outTensor[0][1][i]
+                        val rawBw = if (transposed) outTensor[0][i][2] else outTensor[0][2][i]
+                        val rawBh = if (transposed) outTensor[0][i][3] else outTensor[0][3][i]
+                        val norm = if (rawBw <= 2.0f && rawBh <= 2.0f) 1.0f else 1.0f / 640.0f
+                        val cx = rawCx * norm * wScale
+                        val cy = rawCy * norm * hScale
+                        val bw = rawBw * norm * wScale
+                        val bh = rawBh * norm * hScale
+                        val rect = RectF(cx - bw / 2f, cy - bh / 2f, cx + bw / 2f, cy + bh / 2f)
+                        val name = cocoClasses.getOrElse(bestCls) { "Obj" }
+                        candidates.add(YoloBox(rect, bestCls, "$name ${(maxScore * 100).toInt()}%", maxScore))
                     }
                 }
-                if (bestCls != -1) {
-                    val rawCx = if (isTransposedOutput) outTransposed[0][i][0] else outStd[0][0][i]
-                    val rawCy = if (isTransposedOutput) outTransposed[0][i][1] else outStd[0][1][i]
-                    val rawBw = if (isTransposedOutput) outTransposed[0][i][2] else outStd[0][2][i]
-                    val rawBh = if (isTransposedOutput) outTransposed[0][i][3] else outStd[0][3][i]
-
-                    val norm = if (rawBw <= 2.0f && rawBh <= 2.0f) 1.0f else 1.0f / 640.0f
-                    val cx = rawCx * norm * wScale
-                    val cy = rawCy * norm * hScale
-                    val bw = rawBw * norm * wScale
-                    val bh = rawBh * norm * hScale
-
-                    val rect = RectF(cx - bw / 2f, cy - bh / 2f, cx + bw / 2f, cy + bh / 2f)
-                    val name = cocoClasses.getOrElse(bestCls) { "Obj" }
-                    candidates.add(YoloBox(rect, bestCls, "$name ${(maxScore * 100).toInt()}%", maxScore))
-                }
             }
-            return applyNms(candidates, 0.45f)
+
+            val finalBoxes = if (d2 == 6) candidates else applyNms(candidates, 0.45f)
+            val dt = (SystemClock.uptimeMillis() - t0).coerceAtLeast(1)
+            setStatus("YOLOv8: ${1000 / dt} FPS | Объектов: ${finalBoxes.size}")
+            return finalBoxes
         } catch (e: Exception) {
+            setStatus("ОШИБКА RUN: ${e.javaClass.simpleName}: ${e.message}")
             return emptyList()
         }
     }
 
-
-    
     private fun applyNms(boxes: List<YoloBox>, iouThresh: Float): List<YoloBox> {
         val sorted = boxes.sortedByDescending { it.score }
         val result = mutableListOf<YoloBox>()
