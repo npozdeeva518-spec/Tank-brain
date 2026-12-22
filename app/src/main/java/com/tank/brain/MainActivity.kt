@@ -24,6 +24,7 @@ import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import com.hoho.android.usbserial.driver.UsbSerialPort
 import com.hoho.android.usbserial.driver.UsbSerialProber
+import org.tensorflow.lite.DataType
 import org.tensorflow.lite.Interpreter
 import java.io.ByteArrayOutputStream
 import java.net.ServerSocket
@@ -48,7 +49,16 @@ class MainActivity : AppCompatActivity() {
     private var autoCatMode = false
     private var lastCatX = 0.5f
     private var lastCatSeenMs = 0L
+
     private var outShape = intArrayOf()
+    private var inSize = 320
+    private var isNchw = false
+    private var isInt8Input = false
+    private var inScale = 1f
+    private var inZeroPoint = 0
+    private var isInt8Output = false
+    private var outScale = 1f
+    private var outZeroPoint = 0
 
     @Volatile private var latestJpeg: ByteArray? = null
     @Volatile private var latestDetections: List<YoloBox> = emptyList()
@@ -78,7 +88,7 @@ class MainActivity : AppCompatActivity() {
         root.addView(overlayView)
 
         statusLabel = TextView(this).apply {
-            text = "ИИ: инициализация..."
+            text = "ИИ: загрузка..."
             setTextColor(Color.GREEN)
             setBackgroundColor(Color.argb(170, 0, 0, 0))
             setPadding(16, 8, 16, 8)
@@ -166,23 +176,6 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Exception) {}
     }
 
-        private var inSize = 320
-    private var isInt8Input = false
-    private var inScale = 1f
-    private var inZeroPoint = 0
-    private var isInt8Output = false
-    private var outScale = 1f
-    private var outZeroPoint = 0
-
-        private var inSize = 320
-    private var isNchw = false
-    private var isInt8Input = false
-    private var inScale = 1f
-    private var inZeroPoint = 0
-    private var isInt8Output = false
-    private var outScale = 1f
-    private var outZeroPoint = 0
-
     private fun setupYolo() {
         try {
             val bytes = assets.open("yolov8n.tflite").readBytes()
@@ -198,15 +191,15 @@ class MainActivity : AppCompatActivity() {
             val interp = Interpreter(buf, opts)
             val inTensor = interp.getInputTensor(0)
             val outTensor = interp.getOutputTensor(0)
-            val inShape = inTensor.shape() // [1, 3, 320, 320] или [1, 320, 320, 3]
+            val inShape = inTensor.shape()
             isNchw = (inShape.size == 4 && inShape[1] == 3)
             inSize = if (isNchw) inShape[2] else inShape[1]
-            isInt8Input = (inTensor.dataType() != org.tensorflow.lite.DataType.FLOAT32)
+            isInt8Input = (inTensor.dataType() != DataType.FLOAT32)
             inScale = inTensor.quantizationParams().scale
             inZeroPoint = inTensor.quantizationParams().zeroPoint
 
             outShape = outTensor.shape()
-            isInt8Output = (outTensor.dataType() != org.tensorflow.lite.DataType.FLOAT32)
+            isInt8Output = (outTensor.dataType() != DataType.FLOAT32)
             outScale = outTensor.quantizationParams().scale
             outZeroPoint = outTensor.quantizationParams().zeroPoint
 
@@ -329,7 +322,6 @@ class MainActivity : AppCompatActivity() {
             return emptyList()
         }
     }
-
 
     private fun applyNms(boxes: List<YoloBox>, iouThresh: Float): List<YoloBox> {
         val sorted = boxes.sortedByDescending { it.score }
