@@ -25,9 +25,7 @@ jobs:
       - name: Download YOLOv8n TFLite Model and Fix URLs
         run: |
           mkdir -p app/src/main/assets
-          GH="github.com"
-          REPO="/ultralytics/assets/releases/download/v8.2.0/yolov8n.pt"
-          pip install -q ultralytics tensorflow==2.15.0
+          pip install --break-system-packages -q ultralytics tensorflow onnx onnx2tf sng4onnx onnx_graphsurgeon
           yolo export model=yolov8n.pt format=tflite imgsz=640 half=True
           cp yolov8n_saved_model/yolov8n_float16.tflite app/src/main/assets/yolov8n.tflite
           D3="com"
