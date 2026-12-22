@@ -26,8 +26,8 @@ jobs:
         run: |
           mkdir -p app/src/main/assets
           pip install --break-system-packages -q ultralytics tensorflow onnx onnx2tf sng4onnx onnx_graphsurgeon
-          yolo export model=yolov8n.pt format=tflite imgsz=640 half=True
-          cp yolov8n_saved_model/yolov8n_float16.tflite app/src/main/assets/yolov8n.tflite
+          yolo export model=yolov8n.pt format=tflite imgsz=640
+          cp yolov8n_saved_model/yolov8n_float32.tflite app/src/main/assets/yolov8n.tflite
           D3="com"
           NS="http://schemas.android.${D3}/apk/res/android"
           sed -i "s|xmlns:android=\"[^\"]*\"|xmlns:android=\"${NS}\"|" app/src/main/AndroidManifest.xml
