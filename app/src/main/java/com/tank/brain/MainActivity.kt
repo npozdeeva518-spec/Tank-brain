@@ -166,6 +166,14 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Exception) {}
     }
 
+        private var inSize = 320
+    private var isInt8Input = false
+    private var inScale = 1f
+    private var inZeroPoint = 0
+    private var isInt8Output = false
+    private var outScale = 1f
+    private var outZeroPoint = 0
+
     private fun setupYolo() {
         try {
             val bytes = assets.open("yolov8n.tflite").readBytes()
@@ -174,63 +182,102 @@ class MainActivity : AppCompatActivity() {
                 put(bytes)
                 rewind()
             }
-            val opts = Interpreter.Options().apply { setNumThreads(4) }
+            val opts = Interpreter.Options().apply {
+                setNumThreads(4)
+                setUseXNNPACK(true)
+            }
             val interp = Interpreter(buf, opts)
-            outShape = interp.getOutputTensor(0).shape()
+            val inTensor = interp.getInputTensor(0)
+            val outTensor = interp.getOutputTensor(0)
+            val inShape = inTensor.shape() // [1, 320, 320, 3]
+            inSize = inShape[1]
+            isInt8Input = (inTensor.dataType() != org.tensorflow.lite.DataType.FLOAT32)
+            inScale = inTensor.quantizationParams().scale
+            inZeroPoint = inTensor.quantizationParams().zeroPoint
+
+            outShape = outTensor.shape()
+            isInt8Output = (outTensor.dataType() != org.tensorflow.lite.DataType.FLOAT32)
+            outScale = outTensor.quantizationParams().scale
+            outZeroPoint = outTensor.quantizationParams().zeroPoint
+
             tflite = interp
-            setStatus("YOLOv8 загружен | Форма выхода: ${outShape.contentToString()}")
+            setStatus("YOLO OK ${inShape.contentToString()} -> ${outShape.contentToString()}")
         } catch (e: Exception) {
-            setStatus("ОШИБКА ЗАГРУЗКИ: ${e.javaClass.simpleName}: ${e.message}")
+            setStatus("ERR: ${e.javaClass.simpleName}: ${e.message}")
         }
     }
-
-    private val imgBuffer: ByteBuffer = ByteBuffer.allocateDirect(1 * 640 * 640 * 3 * 4).apply {
-        order(ByteOrder.nativeOrder())
-    }
-    private val intPixels = IntArray(640 * 640)
 
     private fun runYolo(srcBmp: Bitmap): List<YoloBox> {
         val interpreter = tflite ?: return emptyList()
         if (outShape.size != 3) return emptyList()
         try {
             val t0 = SystemClock.uptimeMillis()
-            val resized = Bitmap.createScaledBitmap(srcBmp, 640, 640, true)
-            resized.getPixels(intPixels, 0, 640, 0, 0, 640, 640)
+            val resized = Bitmap.createScaledBitmap(srcBmp, inSize, inSize, true)
+            val pixels = IntArray(inSize * inSize)
+            resized.getPixels(pixels, 0, inSize, 0, 0, inSize, inSize)
 
-            imgBuffer.rewind()
-            for (px in intPixels) {
-                imgBuffer.putFloat(((px shr 16) and 0xFF) / 255.0f)
-                imgBuffer.putFloat(((px shr 8) and 0xFF) / 255.0f)
-                imgBuffer.putFloat((px and 0xFF) / 255.0f)
+            val bytesPerChannel = if (isInt8Input) 1 else 4
+            val inputBuf = ByteBuffer.allocateDirect(1 * inSize * inSize * 3 * bytesPerChannel).apply {
+                order(ByteOrder.nativeOrder())
             }
+
+            for (px in pixels) {
+                val r = ((px shr 16) and 0xFF) / 255.0f
+                val g = ((px shr 8) and 0xFF) / 255.0f
+                val b = (px and 0xFF) / 255.0f
+                if (isInt8Input) {
+                    inputBuf.put(((r / inScale) + inZeroPoint).toInt().toByte())
+                    inputBuf.put(((g / inScale) + inZeroPoint).toInt().toByte())
+                    inputBuf.put(((b / inScale) + inZeroPoint).toInt().toByte())
+                } else {
+                    inputBuf.putFloat(r)
+                    inputBuf.putFloat(g)
+                    inputBuf.putFloat(b)
+                }
+            }
+            inputBuf.rewind()
 
             val d1 = outShape[1]
             val d2 = outShape[2]
-            val outTensor = Array(1) { Array(d1) { FloatArray(d2) } }
-            (interpreter as Interpreter).run(imgBuffer, outTensor)
+            val outBytes = if (isInt8Output) 1 else 4
+            val outputBuf = ByteBuffer.allocateDirect(1 * d1 * d2 * outBytes).apply {
+                order(ByteOrder.nativeOrder())
+            }
+
+            (interpreter as Interpreter).run(inputBuf, outputBuf)
+            outputBuf.rewind()
+
+            val flat = FloatArray(d1 * d2)
+            for (k in flat.indices) {
+                flat[k] = if (isInt8Output) {
+                    (outputBuf.get().toInt() - outZeroPoint) * outScale
+                } else {
+                    outputBuf.float
+                }
+            }
+
+            fun getVal(i: Int, j: Int): Float = flat[i * d2 + j]
 
             val candidates = mutableListOf<YoloBox>()
             val wScale = srcBmp.width.toFloat()
             val hScale = srcBmp.height.toFloat()
+            var topPeak = 0f
 
             if (d2 == 6) {
-                // Вариант А: Встроенный NMS [1, 300, 6] -> [x1, y1, x2, y2, score, classId]
                 for (i in 0 until d1) {
-                    val score = outTensor[0][i][4]
+                    val score = getVal(i, 4)
+                    if (score > topPeak) topPeak = score
                     if (score < 0.35f) continue
-                    val clsId = outTensor[0][i][5].toInt()
-                    val x1 = outTensor[0][i][0]
-                    val y1 = outTensor[0][i][1]
-                    val x2 = outTensor[0][i][2]
-                    val y2 = outTensor[0][i][3]
-                    val norm = if (x2 <= 2.0f && y2 <= 2.0f) 1.0f else 1.0f / 640.0f
+                    val clsId = getVal(i, 5).toInt()
+                    val x1 = getVal(i, 0); val y1 = getVal(i, 1)
+                    val x2 = getVal(i, 2); val y2 = getVal(i, 3)
+                    val norm = if (x2 <= 2.0f && y2 <= 2.0f) 1.0f else 1.0f / inSize.toFloat()
                     val rect = RectF(x1 * norm * wScale, y1 * norm * hScale, x2 * norm * wScale, y2 * norm * hScale)
                     val name = cocoClasses.getOrElse(clsId) { "Obj" }
                     candidates.add(YoloBox(rect, clsId, "$name ${(score * 100).toInt()}%", score))
                 }
             } else {
-                // Вариант Б/В: Сырые якоря [1, 84, 8400] или [1, 8400, 84]
-                val transposed = (d1 == 8400)
+                val transposed = (d1 > d2)
                 val anchors = if (transposed) d1 else d2
                 val channels = if (transposed) d2 else d1
                 val numClasses = channels - 4
@@ -239,22 +286,18 @@ class MainActivity : AppCompatActivity() {
                     var maxScore = 0.35f
                     var bestCls = -1
                     for (c in 0 until numClasses) {
-                        val s = if (transposed) outTensor[0][i][4 + c] else outTensor[0][4 + c][i]
-                        if (s > maxScore) {
-                            maxScore = s
-                            bestCls = c
-                        }
+                        val s = if (transposed) getVal(i, 4 + c) else getVal(4 + c, i)
+                        if (s > topPeak) topPeak = s
+                        if (s > maxScore) { maxScore = s; bestCls = c }
                     }
                     if (bestCls != -1) {
-                        val rawCx = if (transposed) outTensor[0][i][0] else outTensor[0][0][i]
-                        val rawCy = if (transposed) outTensor[0][i][1] else outTensor[0][1][i]
-                        val rawBw = if (transposed) outTensor[0][i][2] else outTensor[0][2][i]
-                        val rawBh = if (transposed) outTensor[0][i][3] else outTensor[0][3][i]
-                        val norm = if (rawBw <= 2.0f && rawBh <= 2.0f) 1.0f else 1.0f / 640.0f
-                        val cx = rawCx * norm * wScale
-                        val cy = rawCy * norm * hScale
-                        val bw = rawBw * norm * wScale
-                        val bh = rawBh * norm * hScale
+                        val rawCx = if (transposed) getVal(i, 0) else getVal(0, i)
+                        val rawCy = if (transposed) getVal(i, 1) else getVal(1, i)
+                        val rawBw = if (transposed) getVal(i, 2) else getVal(2, i)
+                        val rawBh = if (transposed) getVal(i, 3) else getVal(3, i)
+                        val norm = if (rawBw <= 2.0f && rawBh <= 2.0f) 1.0f else 1.0f / inSize.toFloat()
+                        val cx = rawCx * norm * wScale; val cy = rawCy * norm * hScale
+                        val bw = rawBw * norm * wScale; val bh = rawBh * norm * hScale
                         val rect = RectF(cx - bw / 2f, cy - bh / 2f, cx + bw / 2f, cy + bh / 2f)
                         val name = cocoClasses.getOrElse(bestCls) { "Obj" }
                         candidates.add(YoloBox(rect, bestCls, "$name ${(maxScore * 100).toInt()}%", maxScore))
@@ -264,13 +307,14 @@ class MainActivity : AppCompatActivity() {
 
             val finalBoxes = if (d2 == 6) candidates else applyNms(candidates, 0.45f)
             val dt = (SystemClock.uptimeMillis() - t0).coerceAtLeast(1)
-            setStatus("YOLOv8: ${1000 / dt} FPS | Объектов: ${finalBoxes.size}")
+            setStatus("YOLO: ${1000 / dt} FPS | Объектов: ${finalBoxes.size} | пик ${(topPeak * 100).toInt()}%")
             return finalBoxes
         } catch (e: Exception) {
-            setStatus("ОШИБКА RUN: ${e.javaClass.simpleName}: ${e.message}")
+            setStatus("ERR RUN: ${e.javaClass.simpleName}: ${e.message}")
             return emptyList()
         }
     }
+
 
     private fun applyNms(boxes: List<YoloBox>, iouThresh: Float): List<YoloBox> {
         val sorted = boxes.sortedByDescending { it.score }
