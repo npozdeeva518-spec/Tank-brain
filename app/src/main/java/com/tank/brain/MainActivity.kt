@@ -21,23 +21,25 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
-import com.google.mediapipe.framework.image.BitmapImageBuilder
-import com.google.mediapipe.tasks.core.BaseOptions
-import com.google.mediapipe.tasks.core.Delegate
-import com.google.mediapipe.tasks.vision.core.RunningMode
-import com.google.mediapipe.tasks.vision.objectdetector.ObjectDetector
 import com.hoho.android.usbserial.driver.UsbSerialPort
 import com.hoho.android.usbserial.driver.UsbSerialProber
+import org.tensorflow.lite.Interpreter
 import java.io.ByteArrayOutputStream
+import java.io.FileInputStream
 import java.net.ServerSocket
 import java.net.Socket
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.channels.FileChannel
 import java.util.concurrent.Executors
+import kotlin.math.max
+import kotlin.math.min
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var previewView: PreviewView
     private lateinit var overlayView: OverlayView
-    private var objectDetector: ObjectDetector? = null
+    private var tflite: Interpreter? = null
     private var usbPort: UsbSerialPort? = null
     private var boundCamera: androidx.camera.core.Camera? = null
     private val cameraExecutor = Executors.newSingleThreadExecutor()
@@ -48,10 +50,21 @@ class MainActivity : AppCompatActivity() {
     private var lastCatSeenMs = 0L
 
     @Volatile private var latestJpeg: ByteArray? = null
-    @Volatile private var latestDetections: List<DetectedBox> = emptyList()
+    @Volatile private var latestDetections: List<YoloBox> = emptyList()
     private var serverSocket: ServerSocket? = null
 
-    data class DetectedBox(val rect: RectF, val label: String, val rawName: String, val score: Float, val isZoom: Boolean)
+    data class YoloBox(val rect: RectF, val clsId: Int, val label: String, val score: Float)
+
+    private val cocoClasses = arrayOf(
+        "Человек", "Велосипед", "Машина", "Мотоцикл", "Самолет", "Автобус", "Поезд", "Грузовик", "Лодка", "Светофор",
+        "Гидрант", "Знак Стоп", "Паркомат", "Скамейка", "Птица", "КОТ!", "Собака", "Лошадь", "Овца", "Корова",
+        "Слон", "Медведь", "Зебра", "Жираф", "Рюкзак", "Зонт", "Сумка", "Галстук", "Чемодан", "Фрисби",
+        "Лыжи", "Сноуборд", "Мяч", "Воздушный змей", "Бейсбольная бита", "Перчатка", "Скейтборд", "Серф", "Ракетка", "Бутылка",
+        "Бокал", "Кружка", "Вилка", "Нож", "Ложка", "Миска", "Банан", "Яблоко", "Сэндвич", "Апельсин",
+        "Брокколи", "Морковь", "Хот-дог", "Пицца", "Пончик", "Торт", "Стул", "Диван", "Цветок", "Кровать",
+        "Стол", "Туалет", "Телевизор", "Ноутбук", "Мышка", "Пульт", "Клавиатура", "Смартфон", "Микроволновка", "Духовка",
+        "Тостер", "Раковина", "Холодильник", "Книга", "Часы", "Ваза", "Ножницы", "Игрушка", "Фен", "Зубная щетка"
+    )
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -76,7 +89,7 @@ class MainActivity : AppCompatActivity() {
             setBackgroundColor(Color.DKGRAY)
         }
         val btnAuto = Button(this).apply {
-            text = "ОХОТА НА КОТА: ВЫКЛ"
+            text = "ОХОТА КОТ: ВЫКЛ"
             setTextColor(Color.WHITE)
             setBackgroundColor(Color.DKGRAY)
         }
@@ -91,7 +104,7 @@ class MainActivity : AppCompatActivity() {
 
         btnAuto.setOnClickListener {
             autoCatMode = !autoCatMode
-            btnAuto.text = if (autoCatMode) "ОХОТА НА КОТА: ВКЛ" else "ОХОТА НА КОТА: ВЫКЛ"
+            btnAuto.text = if (autoCatMode) "ОХОТА КОТ: ВКЛ" else "ОХОТА КОТ: ВЫКЛ"
             btnAuto.setBackgroundColor(if (autoCatMode) Color.rgb(190, 90, 0) else Color.DKGRAY)
             if (!autoCatMode) sendRawCmd("M:0,0\n")
         }
@@ -107,7 +120,7 @@ class MainActivity : AppCompatActivity() {
         root.addView(bar, params)
         setContentView(root)
 
-        setupDetector()
+        setupYolo()
         connectUsbSerial()
         startWebServer()
 
@@ -135,56 +148,94 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Exception) {}
     }
 
-     private fun setupDetector() {
-     val baseOptions = BaseOptions.builder()
-         .setModelAssetPath("model.tflite")
-         .build()
-     val options = ObjectDetector.ObjectDetectorOptions.builder()
-         .setBaseOptions(baseOptions)
-         .setRunningMode(RunningMode.IMAGE)
-         .setMaxResults(8)
-         .setScoreThreshold(0.42f)
-         .build()
-     objectDetector = ObjectDetector.createFromOptions(this, options)
- }
-
-    private fun runDualDetection(fullBmp: Bitmap): List<DetectedBox> {
-        val det = objectDetector ?: return emptyList()
-        val w = fullBmp.width
-        val h = fullBmp.height
-        val combined = mutableListOf<DetectedBox>()
-
-        // 1. Полный широкий кадр
-        val resFull = det.detect(BitmapImageBuilder(fullBmp).build())
-        for (d in resFull.detections()) {
-            val c = d.categories().firstOrNull() ?: continue
-            val raw = c.categoryName().lowercase()
-            if (raw == "cat" && c.score() < 0.55f) continue
-            combined.add(DetectedBox(d.boundingBox(), overlayView.formatLabel(raw, c.score(), false), raw, c.score(), false))
-        }
-
-        // 2. Прицельный кроп 2.2x по центру пола и дверных проемов (видит далекого кота в коридоре)
-        val cw = (w * 0.45f).toInt()
-        val ch = (h * 0.45f).toInt()
-        val cx = (w - cw) / 2
-        val cy = ((h - ch) * 0.58f).toInt()
-        val cropBmp = Bitmap.createBitmap(fullBmp, cx, cy, cw, ch)
-        val resCrop = det.detect(BitmapImageBuilder(cropBmp).build())
-        for (d in resCrop.detections()) {
-            val c = d.categories().firstOrNull() ?: continue
-            val raw = c.categoryName().lowercase()
-            if (raw == "cat" && c.score() < 0.52f) continue
-            val b = d.boundingBox()
-            val mapped = RectF(cx + b.left, cy + b.top, cx + b.right, cy + b.bottom)
-            combined.add(DetectedBox(mapped, overlayView.formatLabel(raw, c.score(), true), raw, c.score(), true))
-        }
-        return combined
+    private fun setupYolo() {
+        try {
+            val fd = assets.openFd("yolov8n.tflite")
+            val inputStream = FileInputStream(fd.fileDescriptor)
+            val mapped = inputStream.channel.map(FileChannel.MapMode.READ_ONLY, fd.startOffset, fd.declaredLength)
+            val opts = Interpreter.Options().apply { setNumThreads(4) }
+            tflite = Interpreter(mapped, opts)
+        } catch (_: Exception) {}
     }
 
-    private fun trackCatWithMemory(boxes: List<DetectedBox>, imgWidth: Int, imgHeight: Int) {
+    private val imgBuffer: ByteBuffer = ByteBuffer.allocateDirect(1 * 640 * 640 * 3 * 4).apply {
+        order(ByteOrder.nativeOrder())
+    }
+    private val intPixels = IntArray(640 * 640)
+    private val outArray = Array(1) { Array(84) { FloatArray(8400) } }
+
+    private fun runYolo(srcBmp: Bitmap): List<YoloBox> {
+        val interpreter = tflite ?: return emptyList()
+        val resized = Bitmap.createScaledBitmap(srcBmp, 640, 640, true)
+        resized.getPixels(intPixels, 0, 640, 0, 0, 640, 640)
+
+        imgBuffer.rewind()
+        for (px in intPixels) {
+            imgBuffer.putFloat(((px shr 16) and 0xFF) / 255.0f)
+            imgBuffer.putFloat(((px shr 8) and 0xFF) / 255.0f)
+            imgBuffer.putFloat((px and 0xFF) / 255.0f)
+        }
+
+        interpreter.run(imgBuffer, outArray)
+
+        val candidates = mutableListOf<YoloBox>()
+        val wScale = srcBmp.width.toFloat()
+        val hScale = srcBmp.height.toFloat()
+
+        for (i in 0 until 8400) {
+            var maxScore = 0.42f
+            var bestCls = -1
+            for (c in 0 until 80) {
+                val s = outArray[0][4 + c][i]
+                if (s > maxScore) {
+                    maxScore = s
+                    bestCls = c
+                }
+            }
+            if (bestCls != -1) {
+                if (bestCls == 15 && maxScore < 0.50f) continue
+                val cx = outArray[0][0][i] * wScale
+                val cy = outArray[0][1][i] * hScale
+                val bw = outArray[0][2][i] * wScale
+                val bh = outArray[0][3][i] * hScale
+                val rect = RectF(cx - bw / 2f, cy - bh / 2f, cx + bw / 2f, cy + bh / 2f)
+                val name = cocoClasses.getOrElse(bestCls) { "Obj" }
+                candidates.add(YoloBox(rect, bestCls, "$name ${(maxScore * 100).toInt()}%", maxScore))
+            }
+        }
+        return applyNms(candidates, 0.45f)
+    }
+
+    private fun applyNms(boxes: List<YoloBox>, iouThresh: Float): List<YoloBox> {
+        val sorted = boxes.sortedByDescending { it.score }
+        val result = mutableListOf<YoloBox>()
+        for (b in sorted) {
+            var keep = true
+            for (kept in result) {
+                if (b.clsId == kept.clsId && calcIou(b.rect, kept.rect) > iouThresh) {
+                    keep = false
+                    break
+                }
+            }
+            if (keep) result.add(b)
+            if (result.size >= 10) break
+        }
+        return result
+    }
+
+    private fun calcIou(a: RectF, b: RectF): Float {
+        val interL = max(a.left, b.left)
+        val interT = max(a.top, b.top)
+        val interR = min(a.right, b.right)
+        val interB = min(a.bottom, b.bottom)
+        val interArea = max(0f, interR - interL) * max(0f, interB - interT)
+        val unionArea = a.width() * a.height() + b.width() * b.height() - interArea
+        return if (unionArea <= 0f) 0f else interArea / unionArea
+    }
+
+    private fun trackCatWithMemory(boxes: List<YoloBox>, imgWidth: Int, imgHeight: Int) {
         val now = SystemClock.uptimeMillis()
-        // Отсекаем фантомы на потолке/шкафу: кот не выше 75% кадра
-        val cat = boxes.filter { it.rawName == "cat" && it.rect.height() < imgHeight * 0.75f }
+        val cat = boxes.filter { it.clsId == 15 && it.rect.height() < imgHeight * 0.78f }
             .maxByOrNull { it.score }
 
         if (cat != null) {
@@ -200,7 +251,6 @@ class MainActivity : AppCompatActivity() {
         } else {
             val lostTime = now - lastCatSeenMs
             if (lostTime < 2800L && lastCatSeenMs > 0L) {
-                // Погоня по памяти: крутимся в ту сторону, куда ушел кот
                 val turn = if (lastCatX < 0.5f) -135 else 135
                 sendRawCmd("M:$turn,${-turn}\n")
             } else {
@@ -227,18 +277,17 @@ class MainActivity : AppCompatActivity() {
                 val matrix = Matrix().apply { postRotate(imageProxy.imageInfo.rotationDegrees.toFloat()) }
                 val rotated = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
 
-                val detections = runDualDetection(rotated)
+                val detections = runYolo(rotated)
                 latestDetections = detections
                 overlayView.updateBoxes(detections, rotated.width, rotated.height)
                 if (autoCatMode) trackCatWithMemory(detections, rotated.width, rotated.height)
 
-                // Готовим кадр с рамками для Sony Xperia E3
                 val streamBmp = rotated.copy(Bitmap.Config.ARGB_8888, true)
                 val c = Canvas(streamBmp)
                 val p = Paint().apply { color = Color.GREEN; style = Paint.Style.STROKE; strokeWidth = 4f }
                 val tp = Paint().apply { color = Color.GREEN; textSize = 26f; typeface = Typeface.DEFAULT_BOLD }
                 for (b in detections) {
-                    p.color = if (b.rawName == "cat") Color.YELLOW else Color.GREEN
+                    p.color = if (b.clsId == 15) Color.YELLOW else Color.GREEN
                     tp.color = p.color
                     c.drawRect(b.rect, p)
                     c.drawText(b.label, b.rect.left, (b.rect.top - 6f).coerceAtLeast(24f), tp)
@@ -339,35 +388,21 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
         try { serverSocket?.close() } catch (_: Exception) {}
         cameraExecutor.shutdown()
-        objectDetector?.close()
+        tflite?.close()
         try { usbPort?.close() } catch (_: Exception) {}
     }
 }
 
 class OverlayView(context: Context, attrs: AttributeSet?) : View(context, attrs) {
-    private var boxes: List<MainActivity.DetectedBox> = emptyList()
+    private var boxes: List<MainActivity.YoloBox> = emptyList()
     private var imgW = 1
     private var imgH = 1
 
     private val boxPaint = Paint().apply { color = Color.GREEN; style = Paint.Style.STROKE; strokeWidth = 5f }
-    private val roiPaint = Paint().apply { color = Color.argb(90, 255, 255, 0); style = Paint.Style.STROKE; strokeWidth = 2f }
     private val textBgPaint = Paint().apply { color = Color.argb(180, 0, 0, 0); style = Paint.Style.FILL }
     private val textPaint = Paint().apply { color = Color.GREEN; textSize = 36f; typeface = Typeface.DEFAULT_BOLD }
 
-    private val ruNames = mapOf(
-        "person" to "Человек", "cat" to "КОТ!", "dog" to "Собака", "chair" to "Стул",
-        "couch" to "Диван", "bed" to "Кровать", "dining table" to "Стол", "tv" to "Телевизор",
-        "laptop" to "Ноутбук", "mouse" to "Мышка", "remote" to "Пульт", "keyboard" to "Клавиатура",
-        "cell phone" to "Смартфон", "book" to "Книга", "clock" to "Часы", "bottle" to "Бутылка",
-        "cup" to "Кружка", "backpack" to "Рюкзак", "sports ball" to "Мяч", "teddy bear" to "Игрушка"
-    )
-
-    fun formatLabel(raw: String, score: Float, isZoom: Boolean): String {
-        val tag = if (isZoom) "[2x] " else ""
-        return "$tag${ruNames[raw] ?: raw} ${(score * 100).toInt()}%"
-    }
-
-    fun updateBoxes(list: List<MainActivity.DetectedBox>, w: Int, h: Int) {
+    fun updateBoxes(list: List<MainActivity.YoloBox>, w: Int, h: Int) {
         boxes = list
         imgW = w
         imgH = h
@@ -380,13 +415,6 @@ class OverlayView(context: Context, attrs: AttributeSet?) : View(context, attrs)
         val offsetX = (width - imgW * scale) / 2f
         val offsetY = (height - imgH * scale) / 2f
 
-        // Рамка зоны прицельного зума 2.2x по центру пола/дверей
-        val cw = imgW * 0.45f * scale
-        val ch = imgH * 0.45f * scale
-        val cx = offsetX + (imgW * scale - cw) / 2f
-        val cy = offsetY + (imgH * scale - ch) * 0.58f
-        canvas.drawRect(cx, cy, cx + cw, cy + ch, roiPaint)
-
         for (b in boxes) {
             val rect = RectF(
                 offsetX + b.rect.left * scale,
@@ -394,7 +422,7 @@ class OverlayView(context: Context, attrs: AttributeSet?) : View(context, attrs)
                 offsetX + b.rect.right * scale,
                 offsetY + b.rect.bottom * scale
             )
-            boxPaint.color = if (b.rawName == "cat") Color.YELLOW else Color.GREEN
+            boxPaint.color = if (b.clsId == 15) Color.YELLOW else Color.GREEN
             textPaint.color = boxPaint.color
             canvas.drawRect(rect, boxPaint)
             val tw = textPaint.measureText(b.label)
