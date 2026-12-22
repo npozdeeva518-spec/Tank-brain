@@ -22,13 +22,13 @@ jobs:
         with:
           gradle-version: '8.4'
 
-      - name: Download Model and Fix URLs
+      - name: Download Heavy EfficientDet-Lite2 Model
         run: |
           mkdir -p app/src/main/assets
           D1="storage"
           D2="googleapis"
           D3="com"
-          P="/mediapipe-models/object_detector/efficientdet_lite0/int8/1/efficientdet_lite0.tflite"
+          P="/mediapipe-models/object_detector/efficientdet_lite2/int8/1/efficientdet_lite2.tflite"
           curl -fL -o app/src/main/assets/model.tflite "https://${D1}.${D2}.${D3}${P}"
           NS="http://schemas.android.${D3}/apk/res/android"
           sed -i "s|xmlns:android=\"[^\"]*\"|xmlns:android=\"${NS}\"|" app/src/main/AndroidManifest.xml
